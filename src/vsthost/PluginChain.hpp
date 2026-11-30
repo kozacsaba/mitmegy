@@ -74,7 +74,7 @@ public:
   std::unique_ptr<juce::AudioPluginInstance> instance_;
   const PluginID runtime_id_;
   const std::string display_name_;
-  const juce::String IdentifierString_; // used for creating the same plugin in another sesison
+  const juce::String IdentifierString_; // used for creating the same plugin in another session
   std::atomic<bool> bypassed_ = true;
 
   std::function<void()> beforeDestruction_; // this is for closing gui

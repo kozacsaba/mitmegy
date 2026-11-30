@@ -7,6 +7,7 @@ add_executable(processor
   GuiManager.cpp
   MessageHandler.cpp
   PluginWindow.cpp
+  State.cpp
 )
 
 target_link_libraries(processor

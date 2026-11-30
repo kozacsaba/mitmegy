@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GuiManager.hpp"
+#include "State.hpp"
 
 #include "protocol/NamedPipe.hpp"
 #include "protocol/Frame.hpp"
@@ -26,14 +27,12 @@ public:
   void start();
   void stop();
 
-  // TODO:
-  // init --------------------
-  // scanPlugins()
-  // io ----------------------
-  // saveScannedPlugins()
-  // loadScannedPlugins()
-  // savePluginPaths()
-  // loadPluginPaths()
+  juce::StringArray scanPlugins();
+
+  bool saveScannedPlugins() const noexcept;
+  bool loadScannedPlugins();
+  bool saveSnapshot(juce::File file) const noexcept;
+  bool loadSnapshot(juce::File file);
 
 private:
   void processFrame(const Frame& frame);
@@ -57,11 +56,14 @@ private:
   void sendSuccess(size_t id);
   void sendMessage(std::vector<uint8_t>&& payload, size_t type, size_t id);
 
+  State state_;
+
   Engine& engine_;
   PluginChain& chain_;
   PluginRegistry& registry_;
   GuiManager& gui_manager_;
   
+  std::mutex scanned_plugins_mut_;
   std::unordered_map<size_t, juce::PluginDescription> scannedPlugins_;
   size_t global_plugin_id_ = 0;
 

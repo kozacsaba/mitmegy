@@ -54,6 +54,26 @@ std::string narrow(std::wstring_view str)
   return result;
 }
 
+juce::File getAppDataDirectory()
+{
+  auto directory = juce::File::getSpecialLocation(
+    juce::File::userApplicationDataDirectory
+  ).getChildFile("WormHole");
+
+  directory.createDirectory();
+  return directory;
+}
+
+juce::File getScannedPluginListFile()
+{
+  return getAppDataDirectory().getChildFile("plugins.xml");
+}
+
+juce::File getStateSnapshotFile()
+{
+  return getAppDataDirectory().getChildFile("state.bin");
+}
+
 } // namespace
 
 namespace mitmegy
@@ -66,11 +86,25 @@ MessageHandler::MessageHandler(Engine& engine, PluginChain& chain, PluginRegistr
   , gui_manager_(gui_manager)
   , server_(PIPENAME)
   , running_(false)
-{}
+{
+  if(!loadSnapshot(getStateSnapshotFile()))
+  {
+    // TODO: Log error
+  }
+
+  if(!loadScannedPlugins())
+    scanPlugins();
+}
 
 MessageHandler::~MessageHandler()
 {
   stop();
+  const bool saved = saveSnapshot(getStateSnapshotFile());
+  if(!saved)
+  {
+    // TODO: Error log
+    (void)saved;
+  }
 }
 
 void MessageHandler::start()
@@ -95,6 +129,81 @@ void MessageHandler::stop()
 
   if(thread_.joinable())
     thread_.join();
+}
+
+juce::StringArray MessageHandler::scanPlugins()
+{
+  const auto& failures = registry_.scan();
+
+  const auto& scanned = registry_.plugins().getTypes();
+  const size_t num_plugins = scanned.size();
+  { // lock scanned plugins
+    scannedPlugins_.clear();
+    scannedPlugins_.reserve(num_plugins);
+    for(size_t i = 0; i < num_plugins; i++)
+      scannedPlugins_.emplace(global_plugin_id_++, scanned[i]);
+  } // lock scanned plugins
+
+  saveScannedPlugins();
+  return failures;
+}
+
+bool MessageHandler::saveScannedPlugins() const
+{
+  juce::KnownPluginList list;
+  { // lock scanned plugins
+    std::scoped_lock lock(scanned_plugins_mut_);
+    for(const auto& [_, plugin] : scannedPlugins_)
+      list.addType(plugin);
+  } // lock scanned plugins
+
+  std::unique_ptr<juce::XmlElement> xml = list.createXml();
+  if(!xml) return false;
+  juce::File output = getScannedPluginListFile();
+  return xml->writeToFile(output, "");
+}
+
+bool MessageHandler::loadScannedPlugins()
+{
+  juce::File input = getScannedPluginListFile();
+  if(!input.existsAsFile())
+    return false;
+  auto xml = juce::parseXML(input);
+  if(!xml || !xml->hasTagName("KNOWNPLUGINS"))
+    return false;
+
+  juce::KnownPluginList list;
+  list.recreateFromXml(*xml);
+  if(list.getNumTypes() == 0)
+    return false;
+
+  { // lock scanned plugins
+    std::scoped_lock lock(scanned_plugins_mut_);
+    scannedPlugins_.clear();
+    global_plugin_id_ = 0;
+
+    for(const auto& plugin : list.getTypes())
+      scannedPlugins_.emplace(global_plugin_id_++, plugin);
+  } // lock scanned plugins
+
+  return true;
+}
+
+bool MessageHandler::saveSnapshot(juce::File file) const
+{
+  auto output = file.createOutputStream();
+  if(!output || !output->openedOk())
+    return false;
+  return state_.serialize(*output);
+}
+
+bool MessageHandler::loadSnapshot(juce::File file)
+{
+  auto input = file.createInputStream();
+  if(!input || !input->openedOk())
+    return false;
+
+  return state_.deserialize(*input);
 }
 
 void MessageHandler::worker()
@@ -344,15 +453,7 @@ void MessageHandler::handle_open_gui(size_t id, const std::vector<uint8_t>& pl)
 
 void MessageHandler::handle_rescan(size_t id, const std::vector<uint8_t>& pl)
 {
-  scannedPlugins_.clear();
-  const auto& failures = registry_.scan();
-
-  // TODO: Do this by calling the public method instead (see header)
-  const auto& scanned = registry_.plugins().getTypes();
-  const size_t num_plugins = scanned.size();
-  scannedPlugins_.reserve(num_plugins);
-  for(size_t i = 0; i < num_plugins; i++)
-    scannedPlugins_.emplace(global_plugin_id_++, scanned[i]);
+  auto failures = scanPlugins();
 
   using namespace msg;
   FailedScans response;
@@ -398,12 +499,26 @@ void MessageHandler::handle_select_device(size_t id, const std::vector<uint8_t>&
 
 void MessageHandler::handle_save_snapshot(size_t id, const std::vector<uint8_t>& pl)
 {
-  // TODO: no snapshots yet
+  using namespace msg;
+  const SaveSnapshot request = from_bytes<SaveSnapshot>(pl);
+
+  const bool saved = saveSnapshot(juce::File(request.path));
+  if(saved)
+    sendSuccess(id);
+  else
+    sendError(id, "Snapshot could not be saved");
 }
 
 void MessageHandler::handle_load_snapshot(size_t id, const std::vector<uint8_t>& pl)
 {
-  // TODO: no snapshots yet
+  using namespace msg;
+  const LoadSnapshot request = from_bytes<LoadSnapshot>(pl);
+
+  const bool loaded = loadSnapshot(juce::File(request.path));
+  if(loaded)
+    sendSuccess(id);
+  else
+    sendError(id, "Snapshot could not be restored");
 }
 
 void MessageHandler::sendError(size_t id, const std::string& msg)
