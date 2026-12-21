@@ -47,6 +47,7 @@ public:
   std::shared_ptr<const Plugin> plugin_id(const PluginID& id) const;
 
   std::vector<std::shared_ptr<Plugin>> getChain(){ return *live_; }
+  void swap_all(std::vector<std::shared_ptr<Plugin>> new_chain);
 
 private:
   juce::MidiBuffer midi_{};

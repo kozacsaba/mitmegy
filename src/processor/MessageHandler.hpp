@@ -31,7 +31,7 @@ public:
 
   bool saveScannedPlugins() const noexcept;
   bool loadScannedPlugins();
-  bool saveSnapshot(juce::File file) const noexcept;
+  bool saveSnapshot(juce::File file);
   bool loadSnapshot(juce::File file);
 
 private:

@@ -54,6 +54,32 @@ std::string narrow(std::wstring_view str)
   return result;
 }
 
+std::wstring widen(std::string_view str)
+{
+  if (str.empty())
+    return {};
+
+  const int size = MultiByteToWideChar(
+    CP_UTF8,
+    0,
+    str.data(),
+    static_cast<int>(str.size()),
+    nullptr,
+    0);
+
+  std::wstring result(size, L'\0');
+
+  MultiByteToWideChar(
+    CP_UTF8,
+    0,
+    str.data(),
+    static_cast<int>(str.size()),
+    result.data(),
+    size);
+
+  return result;
+}
+
 juce::File getAppDataDirectory()
 {
   auto directory = juce::File::getSpecialLocation(
@@ -72,6 +98,42 @@ juce::File getScannedPluginListFile()
 juce::File getStateSnapshotFile()
 {
   return getAppDataDirectory().getChildFile("state.bin");
+}
+
+std::shared_ptr<mitmegy::PluginChain::Plugin>
+  restorePlugin(mitmegy::PluginRegistry& registry,
+                const mitmegy::PluginSnapshot& snapshot,
+                double sample_rate, int block_size)
+{
+  auto desc = registry.plugins().getTypeForIdentifierString(snapshot.identifier_string);
+  if(!desc)
+    return nullptr;
+
+  auto instance = registry.createInstance(*desc);
+  if(instance == nullptr)
+    return nullptr;
+    
+  auto plugin = std::make_shared<mitmegy::PluginChain::Plugin>
+    (std::move(instance), sample_rate, block_size);
+
+  plugin->bypassed_ = snapshot.bypassed;
+  plugin->instance_->setStateInformation(
+    snapshot.instance_state.getData(),
+    snapshot.instance_state.getSize());
+
+  return plugin;
+}
+
+mitmegy::PluginSnapshot takeSnapshot(
+  const std::shared_ptr<mitmegy::PluginChain::Plugin>& plugin)
+{
+  mitmegy::PluginSnapshot snapshot;
+  snapshot.runtime_id = plugin->runtime_id_;
+  snapshot.identifier_string = plugin->IdentifierString_;
+  plugin->instance_->getStateInformation(snapshot.instance_state);
+  snapshot.bypassed = plugin->bypassed_;
+
+  return snapshot;
 }
 
 } // namespace
@@ -189,12 +251,22 @@ bool MessageHandler::loadScannedPlugins()
   return true;
 }
 
-bool MessageHandler::saveSnapshot(juce::File file) const
+bool MessageHandler::saveSnapshot(juce::File file)
 {
   auto output = file.createOutputStream();
   if(!output || !output->openedOk())
     return false;
-  return state_.serialize(*output);
+
+  auto chain = chain_.getChain();
+  state_.plugin_chain.clear();
+  state_.plugin_chain.reserve(chain.size());
+  for(const auto& plugin : chain)
+    state_.plugin_chain.push_back(takeSnapshot(plugin));
+
+  state_.audio_device = narrow(engine_.getActiveOutput().id);
+
+  if(!state_.serialize(*output))
+    return false;
 }
 
 bool MessageHandler::loadSnapshot(juce::File file)
@@ -203,7 +275,16 @@ bool MessageHandler::loadSnapshot(juce::File file)
   if(!input || !input->openedOk())
     return false;
 
-  return state_.deserialize(*input);
+  if(!state_.deserialize(*input))
+    return false;
+
+  engine_.selectDevice(widen(state_.audio_device));
+
+  std::vector<std::shared_ptr<PluginChain::Plugin>> restored_chain;
+  restored_chain.reserve(state_.plugin_chain.size());
+  for(const auto& plugin : state_.plugin_chain)
+    restored_chain.push_back(restorePlugin(plugin));
+  chain_.swap_all(std::move(restored_chain));
 }
 
 void MessageHandler::worker()

@@ -27,6 +27,7 @@ public:
   const WAVEFORMATEX& getInputFormat() const;
   SampleFormat inputSampleFormat() const;
   size_t maxBlockSize() const;
+  Endpoint getActiveOutput() const { return engine_->getActiveOutput(); }
 
   void setProcessCallback(ProcessCallback callback);
 

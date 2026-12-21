@@ -139,11 +139,7 @@ void PluginChain::add(int index, std::unique_ptr<juce::AudioPluginInstance>&& in
   { // scope
     Chain* stage = stage_.load();
     const Chain* live = live_.load();
-
-    stage->clear();
-    stage->reserve(live->size());
-    for(const auto& elem : *live)
-      stage->push_back(elem);
+    *stage = *live;
   } // scope
 
   if(index == -1)
@@ -174,11 +170,7 @@ void PluginChain::remove(PluginID id)
 {
   Chain* stage = stage_.load();
   const Chain* live = live_.load();
-
-  stage->clear();
-  stage->reserve(live->size());
-  for(const auto& elem : *live)
-    stage->push_back(elem);
+  *stage = *live;
 
   const auto it = std::find_if(stage->begin(), stage->end(), 
     [&](const auto& elem) -> bool {
@@ -216,11 +208,7 @@ void PluginChain::move(PluginID id, size_t index)
 
   Chain* stage = stage_.load();
   const Chain* live = live_.load();
-
-  stage->clear();
-  stage->reserve(live->size());
-  for(const auto& elem : *live)
-    stage->push_back(elem);
+  *stage = *live;
 
   const auto it_from = std::find_if(stage->begin(), stage->end(), 
     [&](const auto& elem) -> bool {
@@ -286,6 +274,27 @@ std::shared_ptr<const PluginChain::Plugin> PluginChain::plugin_id(const PluginID
     return nullptr;
   else
     return *it;
+}
+
+void PluginChain::swap_all(std::vector<std::shared_ptr<Plugin>> new_chain)
+{
+  for(auto& plugin : new_chain)
+    plugin->instance_->prepareToPlay(sampleRate_, maxBlockSize_);
+
+  *stage_.load() = new_chain;
+
+  switch_request_ = SwitchState::pending;
+  waitForSwitch(switch_request_);
+
+  try
+  {
+    stage_.load()->clear();
+  }
+  catch(const std::exception& e)
+  {
+    throw std::runtime_error("Error while destroying a plugin instance: "
+                             + std::string(e.what()));
+  }
 }
 
 } // namespace mitmegy
