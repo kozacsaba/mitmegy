@@ -1,5 +1,6 @@
 #include "MessageHandler.hpp"
 #include "Engine.hpp"
+#include "State.hpp"
 
 #include "vsthost/PluginChain.hpp"
 #include "vsthost/PluginRegistry.hpp"
@@ -16,6 +17,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <type_traits>
 
 static_assert(std::is_same_v<mitmegy::msg::plugin_runtime_id, mitmegy::PluginChain::PluginID>);
@@ -101,25 +103,17 @@ juce::File getStateSnapshotFile()
 }
 
 std::shared_ptr<mitmegy::PluginChain::Plugin>
-  restorePlugin(mitmegy::PluginRegistry& registry,
+  restorePlugin(std::unique_ptr<juce::AudioPluginInstance> instance,
                 const mitmegy::PluginSnapshot& snapshot,
                 double sample_rate, int block_size)
 {
-  auto desc = registry.plugins().getTypeForIdentifierString(snapshot.identifier_string);
-  if(!desc)
-    return nullptr;
-
-  auto instance = registry.createInstance(*desc);
-  if(instance == nullptr)
-    return nullptr;
-    
   auto plugin = std::make_shared<mitmegy::PluginChain::Plugin>
     (std::move(instance), sample_rate, block_size);
 
   plugin->bypassed_ = snapshot.bypassed;
   plugin->instance_->setStateInformation(
     snapshot.instance_state.getData(),
-    snapshot.instance_state.getSize());
+    static_cast<int>(snapshot.instance_state.getSize()));
 
   return plugin;
 }
@@ -128,7 +122,6 @@ mitmegy::PluginSnapshot takeSnapshot(
   const std::shared_ptr<mitmegy::PluginChain::Plugin>& plugin)
 {
   mitmegy::PluginSnapshot snapshot;
-  snapshot.runtime_id = plugin->runtime_id_;
   snapshot.identifier_string = plugin->IdentifierString_;
   plugin->instance_->getStateInformation(snapshot.instance_state);
   snapshot.bypassed = plugin->bypassed_;
@@ -149,24 +142,19 @@ MessageHandler::MessageHandler(Engine& engine, PluginChain& chain, PluginRegistr
   , server_(PIPENAME)
   , running_(false)
 {
-  if(!loadSnapshot(getStateSnapshotFile()))
-  {
-    // TODO: Log error
-  }
-
   if(!loadScannedPlugins())
     scanPlugins();
+
+  const auto snapshotFile = getStateSnapshotFile();
+  if(snapshotFile.existsAsFile() && !loadSnapshot(snapshotFile))
+    log("Could not restore the last session");
 }
 
 MessageHandler::~MessageHandler()
 {
   stop();
-  const bool saved = saveSnapshot(getStateSnapshotFile());
-  if(!saved)
-  {
-    // TODO: Error log
-    (void)saved;
-  }
+  if(!saveSnapshot(getStateSnapshotFile()))
+    log("Could not save the last session");
 }
 
 void MessageHandler::start()
@@ -212,14 +200,7 @@ juce::StringArray MessageHandler::scanPlugins()
 
 bool MessageHandler::saveScannedPlugins() const
 {
-  juce::KnownPluginList list;
-  { // lock scanned plugins
-    std::scoped_lock lock(scanned_plugins_mut_);
-    for(const auto& [_, plugin] : scannedPlugins_)
-      list.addType(plugin);
-  } // lock scanned plugins
-
-  std::unique_ptr<juce::XmlElement> xml = list.createXml();
+  std::unique_ptr<juce::XmlElement> xml = registry_.plugins().createXml();
   if(!xml) return false;
   juce::File output = getScannedPluginListFile();
   return xml->writeToFile(output, "");
@@ -234,8 +215,8 @@ bool MessageHandler::loadScannedPlugins()
   if(!xml || !xml->hasTagName("KNOWNPLUGINS"))
     return false;
 
-  juce::KnownPluginList list;
-  list.recreateFromXml(*xml);
+  registry_.loadPluginList(*xml);
+  const auto& list = registry_.plugins();
   if(list.getNumTypes() == 0)
     return false;
 
@@ -253,38 +234,121 @@ bool MessageHandler::loadScannedPlugins()
 
 bool MessageHandler::saveSnapshot(juce::File file)
 {
-  auto output = file.createOutputStream();
-  if(!output || !output->openedOk())
+  try
+  {
+    State state;
+    const auto chain = chain_.getChain();
+    state.plugin_chain.reserve(chain.size());
+    for(const auto& plugin : chain)
+      state.plugin_chain.push_back(takeSnapshot(plugin));
+
+    state.audio_device = narrow(engine_.getActiveOutput().id);
+
+    // Keep an existing snapshot intact if writing the replacement fails.
+    juce::TemporaryFile temporary(file);
+    {
+      auto output = temporary.getFile().createOutputStream();
+      if(!output || !output->openedOk())
+        return false;
+
+      if(!state.serialize(*output))
+        return false;
+
+      output->flush();
+      if(output->getStatus().failed())
+        return false;
+    }
+
+    return temporary.overwriteTargetFileWithTemporary();
+  }
+  catch(const std::exception& e)
+  {
+    log("Snapshot save failed: " + std::string(e.what()));
     return false;
-
-  auto chain = chain_.getChain();
-  state_.plugin_chain.clear();
-  state_.plugin_chain.reserve(chain.size());
-  for(const auto& plugin : chain)
-    state_.plugin_chain.push_back(takeSnapshot(plugin));
-
-  state_.audio_device = narrow(engine_.getActiveOutput().id);
-
-  if(!state_.serialize(*output))
-    return false;
+  }
 }
 
 bool MessageHandler::loadSnapshot(juce::File file)
 {
-  auto input = file.createInputStream();
-  if(!input || !input->openedOk())
+  try
+  {
+    auto input = file.createInputStream();
+    if(!input || !input->openedOk())
+      return false;
+
+    State state;
+    if(!state.deserialize(*input))
+      return false;
+
+    const auto device_id = widen(state.audio_device);
+    const auto& endpoints = engine_.getEndpoints();
+    if(std::none_of(endpoints.begin(), endpoints.end(), [&](const Endpoint& endpoint)
+    {
+      return endpoint.id == device_id;
+    }))
+    {
+      log("Snapshot output device is unavailable");
+      return false;
+    }
+
+    // Create available instances before modifying the active audio device or chain.
+    // Keep indices aligned with the snapshot, leaving missing plugins empty.
+    std::vector<std::unique_ptr<juce::AudioPluginInstance>> instances(state.plugin_chain.size());
+    for(size_t i = 0; i < state.plugin_chain.size(); ++i)
+    {
+      const auto& plugin = state.plugin_chain[i];
+      auto desc = registry_.plugins().getTypeForIdentifierString(plugin.identifier_string);
+      if(!desc)
+      {
+        log("Skipping unavailable snapshot plugin: " + plugin.identifier_string.toStdString());
+        continue;
+      }
+
+      try
+      {
+        instances[i] = registry_.createInstance(*desc);
+      }
+      catch(const std::runtime_error& e)
+      {
+        // The cached description may refer to a plugin that is no longer installed.
+        log("Skipping snapshot plugin: " + plugin.identifier_string.toStdString()
+            + " (" + e.what() + ")");
+      }
+    }
+
+    if(engine_.getActiveOutput().id != device_id && !engine_.selectDevice(device_id))
+      return false;
+
+    const auto sample_rate = engine_.getInputFormat().nSamplesPerSec;
+    const auto block_size = static_cast<int>(engine_.maxBlockSize());
+
+    std::vector<std::shared_ptr<PluginChain::Plugin>> restored_chain;
+    restored_chain.reserve(state.plugin_chain.size());
+    for(size_t i = 0; i < state.plugin_chain.size(); ++i)
+    {
+      if(!instances[i])
+        continue;
+
+      restored_chain.push_back(restorePlugin(
+        std::move(instances[i]), state.plugin_chain[i], sample_rate, block_size));
+    }
+
+    chain_.swap_all(restored_chain);
+
+    // Until swap_all reports failures itself, verify that it installed the new chain.
+    if(chain_.getChain() != restored_chain)
+    {
+      log("Snapshot plugin chain could not be installed");
+      return false;
+    }
+
+    return true;
+  }
+  catch(const std::exception& e)
+  {
+    log("Snapshot load failed: " + std::string(e.what()));
     return false;
-
-  if(!state_.deserialize(*input))
-    return false;
-
-  engine_.selectDevice(widen(state_.audio_device));
-
-  std::vector<std::shared_ptr<PluginChain::Plugin>> restored_chain;
-  restored_chain.reserve(state_.plugin_chain.size());
-  for(const auto& plugin : state_.plugin_chain)
-    restored_chain.push_back(restorePlugin(plugin));
-  chain_.swap_all(std::move(restored_chain));
+  }
 }
 
 void MessageHandler::worker()

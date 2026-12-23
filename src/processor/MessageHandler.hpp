@@ -1,12 +1,12 @@
 #pragma once
 
 #include "GuiManager.hpp"
-#include "State.hpp"
 
 #include "protocol/NamedPipe.hpp"
 #include "protocol/Frame.hpp"
 #include "vsthost/PluginRegistry.hpp"
 
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <atomic>
@@ -29,7 +29,7 @@ public:
 
   juce::StringArray scanPlugins();
 
-  bool saveScannedPlugins() const noexcept;
+  bool saveScannedPlugins() const;
   bool loadScannedPlugins();
   bool saveSnapshot(juce::File file);
   bool loadSnapshot(juce::File file);
@@ -55,8 +55,6 @@ private:
   void sendError(size_t id, const std::string& msg);
   void sendSuccess(size_t id);
   void sendMessage(std::vector<uint8_t>&& payload, size_t type, size_t id);
-
-  State state_;
 
   Engine& engine_;
   PluginChain& chain_;

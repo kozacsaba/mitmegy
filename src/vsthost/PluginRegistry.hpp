@@ -16,6 +16,7 @@ public:
   juce::StringArray scan();
 
   [[nodiscard]] const juce::KnownPluginList& plugins() const noexcept;
+  void loadPluginList(const juce::XmlElement& xml);
 
   [[nodiscard]] std::unique_ptr<juce::AudioPluginInstance>
   createInstance(const juce::PluginDescription& description) const;

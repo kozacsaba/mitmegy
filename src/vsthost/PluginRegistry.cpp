@@ -37,6 +37,11 @@ PluginRegistry::plugins() const noexcept
   return plugin_list_;
 }
 
+void PluginRegistry::loadPluginList(const juce::XmlElement& xml)
+{
+  plugin_list_.recreateFromXml(xml);
+}
+
 std::unique_ptr<juce::AudioPluginInstance>
 PluginRegistry::createInstance(const juce::PluginDescription& description) const
 {

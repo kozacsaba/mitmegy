@@ -2,6 +2,9 @@
 
 #include "juce_data_structures/juce_data_structures.h"
 
+#include <limits>
+#include <utility>
+
 namespace tag
 {
   using tag = juce::Identifier;
@@ -30,7 +33,6 @@ id audio_device_id = "audio_device_id";
 id path = "path";
 
 // Plugin
-id runtime_id = "runtime_id";
 id identifier = "identifier";
 id plugin_state = "plugin_state";
 id plugin_bypassed = "plugin_bypassed";
@@ -43,25 +45,32 @@ namespace
 juce::ValueTree writePluginSnapshot(const mitmegy::PluginSnapshot& snapshot)
 {
   juce::ValueTree plugin(tag::PluginInstance);
-  plugin.setProperty(prop::runtime_id, (int)snapshot.runtime_id, nullptr);
   plugin.setProperty(prop::identifier, snapshot.identifier_string, nullptr);
   plugin.setProperty(prop::plugin_state, snapshot.instance_state, nullptr);
   plugin.setProperty(prop::plugin_bypassed, snapshot.bypassed, nullptr);
   return plugin;
 }
 
-mitmegy::PluginSnapshot readPluginSnapshot(juce::ValueTree vt)
+bool readPluginSnapshot(const juce::ValueTree& vt, mitmegy::PluginSnapshot& snapshot)
 {
-  mitmegy::PluginSnapshot snapshot;
-  snapshot.runtime_id = (int)vt.getProperty(prop::runtime_id);
-  snapshot.identifier_string = vt.getProperty(prop::identifier);
-  juce::var plugin_state = vt.getProperty(prop::plugin_state);
-  if(auto* data = plugin_state.getBinaryData())
-    snapshot.instance_state = *data;
+  if(vt.getType() != tag::PluginInstance)
+    return false;
 
-  snapshot.bypassed = vt.getProperty(prop::plugin_bypassed);
+  const auto identifier = vt.getProperty(prop::identifier);
+  const auto plugin_state = vt.getProperty(prop::plugin_state);
+  const auto bypassed = vt.getProperty(prop::plugin_bypassed);
+  const auto* data = plugin_state.getBinaryData();
 
-  return snapshot;
+  if(!identifier.isString() || identifier.toString().isEmpty()
+     || !data || !bypassed.isBool()
+     || data->getSize() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+    return false;
+
+  snapshot.identifier_string = identifier.toString();
+  snapshot.instance_state = *data;
+  snapshot.bypassed = (bool)bypassed;
+
+  return true;
 }
 
 } // namespace
@@ -69,7 +78,7 @@ mitmegy::PluginSnapshot readPluginSnapshot(juce::ValueTree vt)
 namespace mitmegy
 {
 
-bool State::serialize(juce::OutputStream& os) const noexcept
+bool State::serialize(juce::OutputStream& os) const
 {
   juce::ValueTree root(tag::AppState);
   root.setProperty(prop::version, (int)version, nullptr);
@@ -91,39 +100,67 @@ bool State::serialize(juce::OutputStream& os) const noexcept
   {
     juce::ValueTree path_node(tag::Path);
     path_node.setProperty(prop::path, juce::String(str), nullptr);
+    search_paths.addChild(path_node, -1, nullptr);
   }
   root.addChild(search_paths, -1, nullptr);
 
-  root.writeToStream(os);
+  // ValueTree::writeToStream does not report write failures.
+  juce::MemoryOutputStream buffer;
+  root.writeToStream(buffer);
+  return os.write(buffer.getData(), buffer.getDataSize());
 }
 
 bool State::deserialize(juce::InputStream& is)
 {
-  auto root = juce::ValueTree::readFromStream(is);
+  const auto root = juce::ValueTree::readFromStream(is);
   if(!root.isValid() || root.getType() != tag::AppState)
     return false;
 
-  version = (int)root.getProperty(prop::version);
+  const auto serialized_version = root.getProperty(prop::version);
+  if(!serialized_version.isInt() || (int)serialized_version != (int)VERSION)
+    return false;
 
-  auto audioDevice = root.getChildWithName(tag::AudioDevice);
-  audio_device = audioDevice.getProperty(prop::audio_device_id).toString().toStdString();
+  State restored;
 
-  auto pluginChain = root.getChildWithName(tag::PluginChain);
-  size_t num_plugins = pluginChain.getNumChildren();
-  plugin_chain.reserve(num_plugins);
+  const auto audioDevice = root.getChildWithName(tag::AudioDevice);
+  if(!audioDevice.isValid())
+    return false;
+
+  const auto device_id = audioDevice.getProperty(prop::audio_device_id);
+  if(!device_id.isString() || device_id.toString().isEmpty())
+    return false;
+
+  restored.audio_device = device_id.toString().toStdString();
+
+  const auto pluginChain = root.getChildWithName(tag::PluginChain);
+  if(!pluginChain.isValid())
+    return false;
+
+  restored.plugin_chain.reserve(pluginChain.getNumChildren());
   for(const auto node : pluginChain)
   {
-    if(node.getType() != tag::PluginInstance)
-      continue;
-    plugin_chain.push_back(readPluginSnapshot(node));
+    PluginSnapshot snapshot;
+    if(!readPluginSnapshot(node, snapshot))
+      return false;
+
+    restored.plugin_chain.push_back(std::move(snapshot));
   }
 
-  auto searchPaths = root.getChildWithName(tag::PluginSearchPaths);
-  size_t num_search_paths = searchPaths.getNumChildren();
-  plugin_search_paths.reserve(num_search_paths);
-  for(const auto node : searchPaths)
-    plugin_search_paths.push_back(node.getProperty(prop::path).toString().toStdString());
+  const auto searchPaths = root.getChildWithName(tag::PluginSearchPaths);
+  if(!searchPaths.isValid())
+    return false;
 
+  restored.plugin_search_paths.reserve(searchPaths.getNumChildren());
+  for(const auto node : searchPaths)
+  {
+    const auto path = node.getProperty(prop::path);
+    if(node.getType() != tag::Path || !path.isString())
+      return false;
+
+    restored.plugin_search_paths.push_back(path.toString().toStdString());
+  }
+
+  *this = std::move(restored);
   return true;
 }
 
