@@ -179,6 +179,8 @@ int wmain(int argc, wchar_t* argv[])
     };
 
     engine.setProcessCallback(std::move(process));
+    engine.setMaintenanceCallback([&]{ plugin_chain.applyPendingSwitch(); });
+    plugin_chain.setSwitchNotifier([&]{ engine.requestMaintenance(); });
 
     const auto sample_rate = engine.getInputFormat().nSamplesPerSec;
     const auto block_size = engine.maxBlockSize();
@@ -193,12 +195,6 @@ int wmain(int argc, wchar_t* argv[])
     if(!restored)
       std::cerr << "Could not restore the last session; the saved snapshot will be preserved."
                 << std::endl;
-
-    // The restored audio output may have a different processing configuration.
-    const auto restored_sample_rate = engine.getInputFormat().nSamplesPerSec;
-    const auto restored_block_size = engine.maxBlockSize();
-    if(restored_sample_rate != sample_rate || restored_block_size != block_size)
-      plugin_chain.configure(restored_sample_rate, static_cast<int>(restored_block_size));
 
     try
     {

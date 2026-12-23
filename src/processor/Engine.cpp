@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <iostream>
+#include <utility>
 
 namespace
 {
@@ -79,13 +80,18 @@ Engine::~Engine()
 
 void Engine::start()
 {
-  if(running_.exchange(true))
+  if(!engine_ || running_.exchange(true))
     return;
 
-  if(engine_ == nullptr)
-    return;
-
-  thread_ = std::thread([this](){ engine_->run(); });
+  try
+  {
+    thread_ = std::thread([this](){ engine_->run(); });
+  }
+  catch(...)
+  {
+    running_ = false;
+    throw;
+  }
 }
 
 void Engine::stop()
@@ -104,37 +110,61 @@ const std::vector<mitmegy::Endpoint>& Engine::getEndpoints()
   return endpoints_;
 }
 
-bool Engine::selectDevice(const std::wstring& endpoint_id)
+std::unique_ptr<AudioEngine> Engine::prepareDevice(const std::wstring& endpoint_id) const
 {
-  auto it = std::find_if(
-    endpoints_.begin(), endpoints_.end(), 
-    [&](const mitmegy::Endpoint& elem)
-    { 
-      return elem.id == endpoint_id; 
+  const auto it = std::find_if(
+    endpoints_.begin(), endpoints_.end(),
+    [&](const Endpoint& elem)
+    {
+      return elem.id == endpoint_id;
     });
 
   if(it == endpoints_.end())
-    return false;
+    return nullptr;
 
-  const bool was_running = running_;
+  return std::make_unique<AudioEngine>(*audio_sink_, *it);
+}
 
+void Engine::activateDevice(std::unique_ptr<AudioEngine> replacement,
+                            const std::function<void()>& before_restart)
+{
+  if(!replacement)
+    throw std::invalid_argument("Cannot activate a null audio engine");
+
+  // Callback assignment may allocate. Do it before stopping the current stream.
+  replacement->process_ = callback_;
+  replacement->maintenance_ = maintenance_callback_;
+
+  const bool was_running = isRunning();
   stop();
-  engine_ = nullptr;
-  engine_ = std::make_unique<mitmegy::AudioEngine>(*audio_sink_, *it);
-  engine_->process_ = callback_;
+  engine_ = std::move(replacement);
+
+  if(before_restart)
+    before_restart();
+
   if(was_running)
     start();
 
-  // TMP
+  const auto output = engine_->getActiveOutput();
+
   log(
     L"Selected output endpoint:\n"
-    L"    " + it->name + L'\n'
-    + L"    ID: " + it->id + L"\n\n"
+    L"    " + output.name + L'\n'
+    + L"    ID: " + output.id + L"\n\n"
     + L"Forwarding:\n"
     + L"    " + audio_sink_->name + L"\n"
-    + L"        -> " + it->name + L"\n"
+    + L"        -> " + output.name + L"\n"
   );
+}
 
+bool Engine::selectDevice(const std::wstring& endpoint_id,
+                          const std::function<void()>& before_restart)
+{
+  auto replacement = prepareDevice(endpoint_id);
+  if(!replacement)
+    return false;
+
+  activateDevice(std::move(replacement), before_restart);
   return true;
 }
 
@@ -167,6 +197,19 @@ void Engine::setProcessCallback(ProcessCallback callback)
   callback_ = std::move(callback);
   if(engine_)
     engine_->process_ = callback;
+}
+
+void Engine::setMaintenanceCallback(MaintenanceCallback callback)
+{
+  maintenance_callback_ = std::move(callback);
+  if(engine_)
+    engine_->maintenance_ = maintenance_callback_;
+}
+
+void Engine::requestMaintenance() noexcept
+{
+  if(engine_)
+    engine_->requestMaintenance();
 }
 
 void Engine::log(const std::string& msg)

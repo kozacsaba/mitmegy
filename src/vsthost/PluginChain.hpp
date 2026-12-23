@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -35,7 +36,13 @@ public:
   void configure(double sampleRate, int maxBlockSize);
   void processBlock(juce::AudioBuffer<float>& buffer);
 
-  // processBlock does the actual switch for all three
+  // Set before starting audio. The notifier wakes the audio thread.
+  void setSwitchNotifier(std::function<void()> notifier);
+
+  // Audio thread only, at a safe point between processing blocks.
+  void applyPendingSwitch() noexcept;
+
+  // Serialized worker thread only. The audio thread performs the actual switch.
   void add(int index, std::unique_ptr<juce::AudioPluginInstance>&& plugin);
   void remove(PluginID id);
   void move(PluginID id, size_t index);
@@ -47,9 +54,18 @@ public:
   std::shared_ptr<const Plugin> plugin_id(const PluginID& id) const;
 
   std::vector<std::shared_ptr<Plugin>> getChain(){ return *live_; }
+  // All plugins in new_chain must already be prepared for the current format.
   void swap_all(std::vector<std::shared_ptr<Plugin>> new_chain);
 
+  // Only when the audio thread is stopped. The new plugins must already be
+  // prepared for the supplied format.
+  void swap_all_offline(std::vector<std::shared_ptr<Plugin>> new_chain,
+                        double sampleRate, int maxBlockSize);
+
 private:
+  void commitStagedChain();
+
+  std::function<void()> switch_notifier_;
   juce::MidiBuffer midi_{};
   double sampleRate_ = 0.0;
   int maxBlockSize_ = 0;

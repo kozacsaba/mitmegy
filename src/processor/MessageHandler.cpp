@@ -319,11 +319,18 @@ bool MessageHandler::loadSnapshot(juce::File file)
       }
     }
 
-    if(engine_.getActiveOutput().id != device_id && !engine_.selectDevice(device_id))
-      return false;
+    std::unique_ptr<AudioEngine> replacement;
+    if(engine_.getActiveOutput().id != device_id)
+    {
+      replacement = engine_.prepareDevice(device_id);
+      if(!replacement)
+        return false;
+    }
 
-    const auto sample_rate = engine_.getInputFormat().nSamplesPerSec;
-    const auto block_size = static_cast<int>(engine_.maxBlockSize());
+    const auto sample_rate = replacement ? replacement->inputFormat().nSamplesPerSec
+                                         : engine_.getInputFormat().nSamplesPerSec;
+    const auto block_size = static_cast<int>(replacement ? replacement->maxBlockSize()
+                                                         : engine_.maxBlockSize());
 
     std::vector<std::shared_ptr<PluginChain::Plugin>> restored_chain;
     restored_chain.reserve(state.plugin_chain.size());
@@ -336,14 +343,19 @@ bool MessageHandler::loadSnapshot(juce::File file)
         std::move(instances[i]), state.plugin_chain[i], sample_rate, block_size));
     }
 
-    chain_.swap_all(restored_chain);
-
-    // Until swap_all reports failures itself, verify that it installed the new chain.
-    if(chain_.getChain() != restored_chain)
+    if(replacement)
     {
-      log("Snapshot plugin chain could not be installed");
-      return false;
+      // The new engine and all plugins are prepared. Stop the old engine,
+      // install the chain offline, then start the new engine if needed.
+      engine_.activateDevice(std::move(replacement), [&]
+      {
+        chain_.swap_all_offline(std::move(restored_chain), sample_rate, block_size);
+      });
     }
+    else if(engine_.isRunning())
+      chain_.swap_all(std::move(restored_chain));
+    else
+      chain_.swap_all_offline(std::move(restored_chain), sample_rate, block_size);
 
     return true;
   }
@@ -356,6 +368,13 @@ bool MessageHandler::loadSnapshot(juce::File file)
 
 void MessageHandler::worker()
 {
+  ComScope com;
+  if(!com.ok())
+  {
+    log("Could not initialize COM on the IPC thread");
+    return;
+  }
+
   std::vector<uint8_t> buffer;
   buffer.resize(4096);
   std::optional<size_t> bytes_received = 0;
@@ -641,7 +660,24 @@ void MessageHandler::handle_select_device(size_t id, const std::vector<uint8_t>&
     return;
   }
 
-  engine_.selectDevice(it->id);
+  if(engine_.getActiveOutput().id != it->id)
+  {
+    const auto sample_rate = engine_.getInputFormat().nSamplesPerSec;
+    const auto block_size = engine_.maxBlockSize();
+
+    if(!engine_.selectDevice(it->id, [&]
+    {
+      const auto new_sample_rate = engine_.getInputFormat().nSamplesPerSec;
+      const auto new_block_size = engine_.maxBlockSize();
+      if(new_sample_rate != sample_rate || new_block_size != block_size)
+        chain_.configure(new_sample_rate, static_cast<int>(new_block_size));
+    }))
+    {
+      sendError(id, "Could not select the audio device");
+      return;
+    }
+  }
+
   sendSuccess(id);
 }
 

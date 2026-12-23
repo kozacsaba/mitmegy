@@ -35,6 +35,7 @@ struct TransportStats
 };
 
 using ProcessCallback = std::function<void(AudioFifo::ReadView&, size_t)>;
+using MaintenanceCallback = std::function<void()>;
 
 class AudioEngine
 {
@@ -43,6 +44,7 @@ public:
 
   void run();
   void requestStop() noexcept;
+  void requestMaintenance() noexcept;
   const TransportStats& stats() const;
 
   const WAVEFORMATEX& inputFormat() const;
@@ -51,6 +53,7 @@ public:
   Endpoint getActiveOutput() const { return output_; }
 
   ProcessCallback process_;
+  MaintenanceCallback maintenance_;
 
 private:
   void capturePacket();
@@ -63,6 +66,7 @@ private:
   Endpoint output_;
 
   UniqueHandle control_event_;
+  UniqueHandle maintenance_event_;
   std::atomic_bool stop_requested_{false};
 
   std::unique_ptr<WasapiCapture> capture_;

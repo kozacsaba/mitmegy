@@ -23,6 +23,7 @@ AudioEngine::AudioEngine(const Endpoint& audio_sink, const Endpoint& output)
   : audio_sink_(audio_sink)
   , output_(output)
   , control_event_(createEvent())
+  , maintenance_event_(createEvent())
   , capture_(std::make_unique<WasapiCapture>(audio_sink_))
   , fifo_(std::make_unique<AudioFifo>(capture_->channels(), capture_->sampleRate()))
   , render_(std::make_unique<WasapiRender>(output_, capture_->format()))
@@ -75,7 +76,7 @@ void AudioEngine::prefill()
 {
   constexpr size_t prefill_ms = 50;
   const size_t target_frames = capture_->sampleRate() * prefill_ms / 1000;
-  const HANDLE events[] = {control_event_.get(), capture_->eventHandle()};
+  const HANDLE events[] = {control_event_.get(), maintenance_event_.get(), capture_->eventHandle()};
 
   while (!stop_requested_.load(std::memory_order_acquire) && 
          fifo_->readableFrames() < target_frames)
@@ -91,12 +92,19 @@ void AudioEngine::prefill()
         fifo_->readableFrames() >= target_frames)
       break;
 
-    const DWORD result = ::WaitForMultipleObjects(2, events, FALSE, INFINITE);
+    const DWORD result = ::WaitForMultipleObjects(3, events, FALSE, INFINITE);
 
     if (result == WAIT_OBJECT_0)
       return;
 
     if (result == WAIT_OBJECT_0 + 1)
+    {
+      if (maintenance_)
+        maintenance_();
+      continue;
+    }
+
+    if (result == WAIT_OBJECT_0 + 2)
       continue;
 
     if (result == WAIT_FAILED)
@@ -169,16 +177,24 @@ bool AudioEngine::renderFromFifo()
 
 void AudioEngine::runLoop()
 {
-  const HANDLE events[] = {control_event_.get(), capture_->eventHandle(), render_->eventHandle()};
+  const HANDLE events[] = {control_event_.get(), maintenance_event_.get(),
+                           capture_->eventHandle(), render_->eventHandle()};
 
   while (!stop_requested_.load(std::memory_order_acquire))
   {
-    const DWORD result = ::WaitForMultipleObjects(3, events, FALSE, INFINITE);
+    const DWORD result = ::WaitForMultipleObjects(4, events, FALSE, INFINITE);
 
     if (result == WAIT_OBJECT_0)
       return;
 
     if (result == WAIT_OBJECT_0 + 1)
+    {
+      if (maintenance_)
+        maintenance_();
+      continue;
+    }
+
+    if (result == WAIT_OBJECT_0 + 2)
     {
       while (!stop_requested_.load(std::memory_order_acquire) &&
              capture_->nextPacketFrames() > 0)
@@ -189,7 +205,7 @@ void AudioEngine::runLoop()
       continue;
     }
 
-    if (result == WAIT_OBJECT_0 + 2)
+    if (result == WAIT_OBJECT_0 + 3)
     {
       while (!stop_requested_.load(std::memory_order_acquire) && renderFromFifo()) {}
       continue;
@@ -248,6 +264,11 @@ void AudioEngine::requestStop() noexcept
 {
   stop_requested_.store(true, std::memory_order_release);
   ::SetEvent(control_event_.get());
+}
+
+void AudioEngine::requestMaintenance() noexcept
+{
+  ::SetEvent(maintenance_event_.get());
 }
 
 } // namespace mitmegy

@@ -22,7 +22,15 @@ public:
   bool isRunning() const { return running_; }
 
   const std::vector<mitmegy::Endpoint>& getEndpoints();
-  bool selectDevice(const std::wstring& endpoint_id);
+  bool selectDevice(const std::wstring& endpoint_id,
+                    const std::function<void()>& before_restart = {});
+
+  // Prepare a new stream without stopping or replacing the current stream.
+  std::unique_ptr<AudioEngine> prepareDevice(const std::wstring& endpoint_id) const;
+
+  // Runs before_restart after the old stream is stopped and before restarting.
+  void activateDevice(std::unique_ptr<AudioEngine> replacement,
+                      const std::function<void()>& before_restart = {});
 
   const WAVEFORMATEX& getInputFormat() const;
   SampleFormat inputSampleFormat() const;
@@ -30,6 +38,8 @@ public:
   Endpoint getActiveOutput() const { return engine_->getActiveOutput(); }
 
   void setProcessCallback(ProcessCallback callback);
+  void setMaintenanceCallback(MaintenanceCallback callback);
+  void requestMaintenance() noexcept;
 
 private:
   void log(const std::string& msg);
@@ -45,6 +55,7 @@ private:
   std::unique_ptr<mitmegy::AudioEngine> engine_;
 
   ProcessCallback callback_;
+  MaintenanceCallback maintenance_callback_;
 
 }; // Engine
 
