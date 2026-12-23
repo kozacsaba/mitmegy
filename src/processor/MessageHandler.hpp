@@ -33,6 +33,8 @@ public:
   bool loadScannedPlugins();
   bool saveSnapshot(juce::File file);
   bool loadSnapshot(juce::File file);
+  bool saveLastSession();
+  bool loadLastSession();
 
 private:
   void processFrame(const Frame& frame);

@@ -2,6 +2,8 @@
 
 #include "juce_events/juce_events.h"
 
+#include <memory>
+
 namespace mitmegy
 {
 
@@ -78,18 +80,18 @@ void GuiManager::close(PluginChain::Plugin* plugin)
     return;
   }
 
-  std::atomic<bool> closed{false};
+  auto closed = std::make_shared<std::atomic<bool>>(false);
 
-  const bool posted = juce::MessageManager::callAsync([this, plugin, &closed]
+  const bool posted = juce::MessageManager::callAsync([this, plugin, closed]
   {
     windows_.erase(plugin);
 
-    closed.store(true, std::memory_order_release);
-    closed.notify_one();
+    closed->store(true, std::memory_order_release);
+    closed->notify_one();
   });
 
   if (posted)
-    closed.wait(false, std::memory_order_acquire);
+    closed->wait(false, std::memory_order_acquire);
 }
 
 void GuiManager::message_thread()

@@ -141,20 +141,11 @@ MessageHandler::MessageHandler(Engine& engine, PluginChain& chain, PluginRegistr
   , gui_manager_(gui_manager)
   , server_(PIPENAME)
   , running_(false)
-{
-  if(!loadScannedPlugins())
-    scanPlugins();
-
-  const auto snapshotFile = getStateSnapshotFile();
-  if(snapshotFile.existsAsFile() && !loadSnapshot(snapshotFile))
-    log("Could not restore the last session");
-}
+{}
 
 MessageHandler::~MessageHandler()
 {
   stop();
-  if(!saveSnapshot(getStateSnapshotFile()))
-    log("Could not save the last session");
 }
 
 void MessageHandler::start()
@@ -230,6 +221,18 @@ bool MessageHandler::loadScannedPlugins()
   } // lock scanned plugins
 
   return true;
+}
+
+bool MessageHandler::saveLastSession()
+{
+  return saveSnapshot(getStateSnapshotFile());
+}
+
+bool MessageHandler::loadLastSession()
+{
+  const auto file = getStateSnapshotFile();
+  // A first launch has no saved session and is not a restore failure.
+  return !file.exists() || loadSnapshot(file);
 }
 
 bool MessageHandler::saveSnapshot(juce::File file)
@@ -366,7 +369,7 @@ void MessageHandler::worker()
         continue;
     } // lock connection
 
-    while((bytes_received = connection_->readSome(buffer)).has_value())
+    while(running_ && (bytes_received = connection_->readSome(buffer)).has_value())
     {
       const size_t received = bytes_received.value();
       if(received == 0)
@@ -375,7 +378,7 @@ void MessageHandler::worker()
       framer_.pushBytes({buffer.data(), received});
 
       std::optional<Frame> frame;
-      while((frame = framer_.getFrame()).has_value())
+      while(running_ && (frame = framer_.getFrame()).has_value())
         processFrame(frame.value());
     }
 
@@ -588,8 +591,8 @@ void MessageHandler::handle_open_gui(size_t id, const std::vector<uint8_t>& pl)
   if(plugin == nullptr)
     throw std::runtime_error("Invalid plugin id");
 
-  plugin->beforeDestruction_ = [this, plugin_ptr = plugin.get()]()
-  { gui_manager_.close(plugin_ptr); };
+  plugin->beforeDestruction_ = [gui_manager = &gui_manager_, plugin_ptr = plugin.get()]()
+  { gui_manager->close(plugin_ptr); };
   
   gui_manager_.open(plugin.get());
 
